@@ -261,7 +261,7 @@ def run_tilelang_mla(q, block_table, blocked_k, max_seqlen_pad, block_size, b, s
     blocked_k_nope, blocked_k_pe = blocked_k[..., :dv].contiguous(), blocked_k[..., dv:].contiguous()
 
     dpe = d - dv
-    num_kv_splits = 1
+    num_kv_splits = 8
     BLOCK_N = 64
     BLOCK_H = min(64, h_q // h_kv)
     softmax_scale = d**-0.5
@@ -288,7 +288,6 @@ def run_tilelang_mla(q, block_table, blocked_k, max_seqlen_pad, block_size, b, s
     t = do_bench(flash_mla_tilelang)
     out_ref = run_torch_mla(q, block_table, blocked_k, max_seqlen_pad, block_size, b, s_q, cache_seqlens, h_q, h_kv, d, dv, causal, dtype)
     torch.testing.assert_close(out_flash, out_ref, rtol=0.01, atol=0.01)
-    print("All close")
     return out_flash, t
 
 
@@ -306,25 +305,32 @@ if __name__ == "__main__":
     device = "cuda"
     dtype = torch.float16
 
-    s_q = 1  # for decode, s_q = 1
-    block_size = 64
-    cache_seqlens = torch.tensor([cache_seqlen + 2 * i for i in range(b)], dtype=torch.int32, device=device)
-    dpe = d - dv
-    causal = True
+    for bsz in range(1, b+1):
+        s_q = 1  # for decode, s_q = 1
+        block_size = 64
+        cache_seqlens = torch.tensor([cache_seqlen + 2 * i for i in range(bsz)], dtype=torch.int32, device=device)
+        dpe = d - dv
+        causal = True
 
-    total_seqlens = cache_seqlens.sum().item()
-    mean_seqlens = cache_seqlens.float().mean().int().item()
-    max_seqlen = cache_seqlens.max().item()
-    max_seqlen_pad = math.ceil(max_seqlen / 256) * 256
+        total_seqlens = cache_seqlens.sum().item()
+        mean_seqlens = cache_seqlens.float().mean().int().item()
+        max_seqlen = cache_seqlens.max().item()
+        max_seqlen_pad = math.ceil(max_seqlen / 256) * 256
 
-    total_flops = s_q * total_seqlens * h_q * d * 2
+        qk_flops = 2 * s_q * h_q * total_seqlens * d
+        pv_flops = 2 * s_q * h_q * total_seqlens * dv
+        total_flops = qk_flops + pv_flops
+        # total_flops = s_q * total_seqlens * h_q * d * 2
 
-    q = torch.randn(b, s_q, h_q, d, dtype=dtype, device=device)
-    block_table = torch.arange(b * max_seqlen_pad // block_size, dtype=torch.int32, device=device).view(b, max_seqlen_pad // block_size)
-    blocked_k = torch.randn(block_table.numel(), block_size, h_kv, d, dtype=dtype, device=device)
-    out_flash, latency = run_tilelang_mla(
-        q, block_table, blocked_k, max_seqlen_pad, block_size, b, s_q, cache_seqlens, h_q, h_kv, d, dv, causal, dtype
-    )
+        if math.log2(bsz) % 1 != 0:
+            continue
+        print(f"batch size: {bsz}")
+        q = torch.randn(bsz, s_q, h_q, d, dtype=dtype, device=device)
+        block_table = torch.arange(bsz * max_seqlen_pad // block_size, dtype=torch.int32, device=device).view(bsz, max_seqlen_pad // block_size)
+        blocked_k = torch.randn(block_table.numel(), block_size, h_kv, d, dtype=dtype, device=device)
+        out_flash, latency = run_tilelang_mla(
+            q, block_table, blocked_k, max_seqlen_pad, block_size, bsz, s_q, cache_seqlens, h_q, h_kv, d, dv, causal, dtype
+        )
 
-    print("Tile-lang: {:.2f} ms".format(latency))
-    print("Tile-lang: {:.2f} TFlops".format(total_flops / latency * 1e-9))
+        print("Tile-lang: {:.2f} ms".format(latency))
+        print("Tile-lang: {:.2f} TFlops".format(total_flops / latency * 1e-9))

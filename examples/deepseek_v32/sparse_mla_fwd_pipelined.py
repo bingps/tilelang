@@ -4,6 +4,7 @@ import tilelang
 from tilelang import language as T
 from tilelang.engine.callback import register_cuda_postproc_callback
 import argparse
+import math
 
 
 @tilelang.jit(
@@ -400,7 +401,7 @@ def test_sparse_mla_fwd_pipelined(
                 i_i = torch.randperm(min(max(1, ((t + q_start_s_index) // KV_stride)), SKV))[:topk]
                 indices[b, t, h, : len(i_i)] = i_i
 
-    kernel = sparse_mla_fwd_interface(q, kv, indices, q_start_s_index, KV_stride, return_kernel=True, print_kernel=True)
+    kernel = sparse_mla_fwd_interface(q, kv, indices, q_start_s_index, KV_stride, return_kernel=True, print_kernel=False)
 
     def fn():
         out, lse = kernel(q, kv, indices, q_start_s_index_t)
@@ -461,9 +462,18 @@ def run_regression_perf(B=1, S=4096, SKV=8192, H=128, HKV=1, DQK=576, DV=512, to
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--test_correctness", action="store_true")
+    parser.add_argument("--batch", type=int, default=128, help="batch size")
     args = parser.parse_args()
     if args.test_correctness:
         B, S, SKV, H, HKV, DQK, DV, topk, dtype = 1, 1024, 8192, 128, 1, 576, 512, 2048, torch.bfloat16
     else:
         B, S, SKV, H, HKV, DQK, DV, topk, dtype = 1, 4096, 8192, 128, 1, 576, 512, 2048, torch.bfloat16
-    test_sparse_mla_fwd_pipelined(B, S, SKV, H, HKV, DQK, DV, topk, dtype, check_correctness=args.test_correctness)
+
+    b = args.batch
+
+    for B in range(1, b+1):
+        if math.log2(B) % 1 != 0:
+            continue
+        print(f"batch size: {B}")
+        S, SKV, H, HKV, DQK, DV, topk, dtype = 1, 8192, 128, 1, 576, 512, 2048, torch.bfloat16
+        test_sparse_mla_fwd_pipelined(B, S, SKV, H, HKV, DQK, DV, topk, dtype, check_correctness=args.test_correctness)
