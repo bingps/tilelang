@@ -6,10 +6,11 @@
 #include <random>
 #include <unordered_set>
 #include <cstdint>
+#include <cstddef>
+#include <utility>
 #include <cassert>
-
-// --- CUDA 错误检查宏 ---
-#define CUDA_CHECK(call) \
+ 
+ #define CUDA_CHECK(call) \
 do { \
     cudaError_t err = call; \
     if (err != cudaSuccess) { \
@@ -18,8 +19,7 @@ do { \
         exit(err); \
     } \
 } while(0)
-
-// --- CUDA Kernel (与前文一致) ---
+ 
 __device__ inline uint32_t hash_func(uint32_t x) {
     x ^= x >> 16;
     x *= 0x7feb352d;
@@ -28,55 +28,61 @@ __device__ inline uint32_t hash_func(uint32_t x) {
     x ^= x >> 16;
     return x;
 }
-
+ 
 __global__ void find_differences_kernel(
     const int32_t* __restrict__ index1,
     const int32_t* __restrict__ index2,
-    int32_t* __restrict__ diff1,      
-    int* __restrict__ diff1_count, 
-    int32_t* __restrict__ diff2,      
-    int* __restrict__ diff2_count) 
+    int32_t* __restrict__ diff1,
+    int* __restrict__ diff1_count,
+    int32_t* __restrict__ diff2,
+    int* __restrict__ diff2_count,
+    int N)
 {
+    int b = (int)blockIdx.x;
+    size_t base = (size_t)b * (size_t)N;
+    const int32_t* __restrict__ b_index1 = index1 + base;
+    const int32_t* __restrict__ b_index2 = index2 + base;
+    int32_t* __restrict__ b_diff1 = diff1 + base;
+    int32_t* __restrict__ b_diff2 = diff2 + base;
+    int* __restrict__ b_diff1_count = diff1_count + b;
+    int* __restrict__ b_diff2_count = diff2_count + b;
+ 
     __shared__ unsigned long long ht[4096];
     __shared__ int s_diff1_count;
     __shared__ int s_diff2_count;
-
+ 
     int tid = threadIdx.x;
-
+ 
     if (tid == 0) {
         s_diff1_count = 0;
         s_diff2_count = 0;
     }
-    for (int i = tid; i < 4096; i += 512) {
-        ht[i] = 0ULL; 
+    for (int i = tid; i < 4096; i += blockDim.x) {
+        ht[i] = 0ULL;
     }
     __syncthreads();
-
-    for (int i = 0; i < 4; ++i) {
-        int idx = tid + i * 512;
-        uint32_t key = (uint32_t)index1[idx];
+ 
+    for (int idx = tid; idx < N; idx += blockDim.x) {
+        uint32_t key = (uint32_t)b_index1[idx];
         unsigned long long entry = (1ULL << 32) | key;
         uint32_t pos = hash_func(key) & 4095;
-        
+ 
         while (true) {
             unsigned long long old = atomicCAS(&ht[pos], 0ULL, entry);
-            if (old == 0ULL) break; 
-            pos = (pos + 1) & 4095; 
+            if (old == 0ULL) break;
+            pos = (pos + 1) & 4095;
         }
     }
     __syncthreads();
-
-    for (int i = 0; i < 4; ++i) {
-        int idx = tid + i * 512;
-        uint32_t key = (uint32_t)index2[idx];
+ 
+    for (int idx = tid; idx < N; idx += blockDim.x) {
+        uint32_t key = (uint32_t)b_index2[idx];
         uint32_t pos = hash_func(key) & 4095;
         bool found = false;
-        
+ 
         while (true) {
             unsigned long long old = ht[pos];
-            if (old == 0ULL) {
-                break; 
-            }
+            if (old == 0ULL) break;
             if ((uint32_t)old == key && (old >> 32) == 1ULL) {
                 unsigned long long expected = (1ULL << 32) | key;
                 unsigned long long desired  = (2ULL << 32) | key;
@@ -86,155 +92,257 @@ __global__ void find_differences_kernel(
             }
             pos = (pos + 1) & 4095;
         }
-        
+ 
         if (!found) {
             int out_idx = atomicAdd(&s_diff2_count, 1);
-            diff2[out_idx] = (int32_t)key;
+            b_diff2[out_idx] = (int32_t)key;
         }
     }
     __syncthreads();
-
-    for (int i = tid; i < 4096; i += 512) {
+ 
+    for (int i = tid; i < 4096; i += blockDim.x) {
         unsigned long long val = ht[i];
         if ((val >> 32) == 1ULL) {
             int out_idx = atomicAdd(&s_diff1_count, 1);
-            diff1[out_idx] = (int32_t)(val & 0xFFFFFFFF);
+            b_diff1[out_idx] = (int32_t)(val & 0xFFFFFFFF);
         }
     }
     __syncthreads();
-
+ 
     if (tid == 0) {
-        *diff1_count = s_diff1_count;
-        *diff2_count = s_diff2_count;
+        *b_diff1_count = s_diff1_count;
+        *b_diff2_count = s_diff2_count;
     }
 }
-
-// --- 主机测试函数 ---
-int main() {
-    const int N = 2048;
-    const int diff_count_target = 2048; // 设置少数不同元素的数量
-    
-    std::cout << "Initializing data: " << N << " elements, " 
-              << diff_count_target << " differences." << std::endl;
-
-    // 1. 生成测试数据
-    std::vector<int32_t> h_index1(N);
-    std::vector<int32_t> h_index2(N);
-    
-    // 前 N - diff_count_target 个元素完全相同
-    for (int i = 0; i < N - diff_count_target; ++i) {
-        h_index1[i] = i + 1; // 1 到 2000
-        h_index2[i] = i + 1;
+ 
+static void generate_pair(
+    int32_t* out1,
+    int32_t* out2,
+    int N,
+    int diff_count_target,
+    int32_t max_indices,
+    std::mt19937& rng)
+{
+    std::uniform_int_distribution<int32_t> dist(0, max_indices - 1);
+    std::unordered_set<int32_t> used;
+    used.reserve((size_t)N + (size_t)diff_count_target);
+ 
+    auto draw_unique = [&]() -> int32_t {
+        while (true) {
+            int32_t v = dist(rng);
+            if (used.insert(v).second) return v;
+        }
+    };
+ 
+    const int common_count = N - diff_count_target;
+    for (int i = 0; i < common_count; ++i) {
+        int32_t v = draw_unique();
+        out1[i] = v;
+        out2[i] = v;
     }
-    
-    // 剩下的元素各自独有
     for (int i = 0; i < diff_count_target; ++i) {
-        h_index1[N - diff_count_target + i] = 10000 + i; // index1 独有: 10000起
-        h_index2[N - diff_count_target + i] = 20000 + i; // index2 独有: 20000起
+        out1[common_count + i] = draw_unique();
+        out2[common_count + i] = draw_unique();
     }
-    
-    // 随机打乱两组数组（模拟非排序的无序输入）
+ 
+    std::shuffle(out1, out1 + N, rng);
+    std::shuffle(out2, out2 + N, rng);
+}
+ 
+static std::pair<std::vector<int32_t>, std::vector<int32_t>> cpu_diff(
+    const int32_t* a,
+    const int32_t* b,
+    int N)
+{
+    std::unordered_set<int32_t> set_a(a, a + N);
+    std::unordered_set<int32_t> set_b(b, b + N);
+    std::vector<int32_t> d1;
+    std::vector<int32_t> d2;
+    d1.reserve(N);
+    d2.reserve(N);
+    for (int i = 0; i < N; ++i) {
+        if (set_b.find(a[i]) == set_b.end()) d1.push_back(a[i]);
+        if (set_a.find(b[i]) == set_a.end()) d2.push_back(b[i]);
+    }
+    std::sort(d1.begin(), d1.end());
+    std::sort(d2.begin(), d2.end());
+    return {std::move(d1), std::move(d2)};
+}
+ 
+int main() {
+    const int MAX_BS = 128;
+    const int N = 2048;
+    const int diff_count_target = 48;
+    constexpr int32_t MAX_INDICES = 1 << 20;
+ 
+    assert((MAX_BS & (MAX_BS - 1)) == 0);
+    assert(diff_count_target >= 0 && diff_count_target <= N);
+    assert(MAX_INDICES >= (N + diff_count_target));
+ 
+    std::cout << "Config: MAX_BS=" << MAX_BS
+              << ", N=" << N
+              << ", differences=" << diff_count_target
+              << std::endl;
+ 
+    std::vector<int32_t> h_index1((size_t)MAX_BS * (size_t)N);
+    std::vector<int32_t> h_index2((size_t)MAX_BS * (size_t)N);
     std::mt19937 rng(42);
-    std::shuffle(h_index1.begin(), h_index1.end(), rng);
-    std::shuffle(h_index2.begin(), h_index2.end(), rng);
-
-    // 2. CPU 参考实现（用于正确性验证）
-    std::unordered_set<int32_t> set1(h_index1.begin(), h_index1.end());
-    std::unordered_set<int32_t> set2(h_index2.begin(), h_index2.end());
-    
-    std::vector<int32_t> cpu_diff1;
-    std::vector<int32_t> cpu_diff2;
-    for (auto val : h_index1) { if (set2.find(val) == set2.end()) cpu_diff1.push_back(val); }
-    for (auto val : h_index2) { if (set1.find(val) == set1.end()) cpu_diff2.push_back(val); }
-    
-    // CPU 结果排序，为了验证
-    std::sort(cpu_diff1.begin(), cpu_diff1.end());
-    std::sort(cpu_diff2.begin(), cpu_diff2.end());
-
-    // 3. 申请 GPU 内存
-    int32_t *d_index1, *d_index2, *d_diff1, *d_diff2;
-    int *d_diff1_count, *d_diff2_count;
-    
-    CUDA_CHECK(cudaMalloc(&d_index1, N * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_index2, N * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_diff1, N * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_diff2, N * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d_diff1_count, sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&d_diff2_count, sizeof(int)));
-
-    // 拷贝数据至设备
-    CUDA_CHECK(cudaMemcpy(d_index1, h_index1.data(), N * sizeof(int32_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_index2, h_index2.data(), N * sizeof(int32_t), cudaMemcpyHostToDevice));
-
-    // 4. 正确性验证（单次执行）
-    find_differences_kernel<<<1, 512>>>(d_index1, d_index2, d_diff1, d_diff1_count, d_diff2, d_diff2_count);
-    CUDA_CHECK(cudaDeviceSynchronize());
-    
-    int h_diff1_count = 0, h_diff2_count = 0;
-    CUDA_CHECK(cudaMemcpy(&h_diff1_count, d_diff1_count, sizeof(int), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(&h_diff2_count, d_diff2_count, sizeof(int), cudaMemcpyDeviceToHost));
-    
-    std::vector<int32_t> gpu_diff1(h_diff1_count);
-    std::vector<int32_t> gpu_diff2(h_diff2_count);
-    CUDA_CHECK(cudaMemcpy(gpu_diff1.data(), d_diff1, h_diff1_count * sizeof(int32_t), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(gpu_diff2.data(), d_diff2, h_diff2_count * sizeof(int32_t), cudaMemcpyDeviceToHost));
-
-    // 由于 GPU 哈希表的并行性，输出是无序的，需排序后验证
-    std::sort(gpu_diff1.begin(), gpu_diff1.end());
-    std::sort(gpu_diff2.begin(), gpu_diff2.end());
-
-    bool pass = true;
-    if (cpu_diff1 != gpu_diff1 || cpu_diff2 != gpu_diff2) {
-        pass = false;
-        std::cerr << "Validation FAILED!" << std::endl;
-    } else {
-        std::cout << "Validation PASSED! Correctly found " << h_diff1_count << " differences." << std::endl;
-    }
-    assert(pass);
-
-    // 5. 性能测速 (延迟评估)
-    // 循环多次取平均以规避 launch overhead 抖动
+ 
+    int32_t *d_index1 = nullptr, *d_index2 = nullptr, *d_diff1 = nullptr, *d_diff2 = nullptr;
+    int *d_diff1_count = nullptr, *d_diff2_count = nullptr;
+ 
+    CUDA_CHECK(cudaMalloc(&d_index1, (size_t)MAX_BS * (size_t)N * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_index2, (size_t)MAX_BS * (size_t)N * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_diff1, (size_t)MAX_BS * (size_t)N * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_diff2, (size_t)MAX_BS * (size_t)N * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_diff1_count, (size_t)MAX_BS * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_diff2_count, (size_t)MAX_BS * sizeof(int)));
+ 
+    auto run_validate = [&](int bs) {
+        for (int b = 0; b < bs; ++b) {
+            generate_pair(
+                h_index1.data() + (size_t)b * (size_t)N,
+                h_index2.data() + (size_t)b * (size_t)N,
+                N,
+                diff_count_target,
+                MAX_INDICES,
+                rng);
+        }
+ 
+        CUDA_CHECK(cudaMemcpy(
+            d_index1,
+            h_index1.data(),
+            (size_t)bs * (size_t)N * sizeof(int32_t),
+            cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(
+            d_index2,
+            h_index2.data(),
+            (size_t)bs * (size_t)N * sizeof(int32_t),
+            cudaMemcpyHostToDevice));
+ 
+        find_differences_kernel<<<bs, 512>>>(
+            d_index1,
+            d_index2,
+            d_diff1,
+            d_diff1_count,
+            d_diff2,
+            d_diff2_count,
+            N);
+        CUDA_CHECK(cudaDeviceSynchronize());
+ 
+        std::vector<int> h_c1(bs, 0), h_c2(bs, 0);
+        CUDA_CHECK(cudaMemcpy(h_c1.data(), d_diff1_count, (size_t)bs * sizeof(int), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_c2.data(), d_diff2_count, (size_t)bs * sizeof(int), cudaMemcpyDeviceToHost));
+ 
+        std::vector<int32_t> h_d1((size_t)bs * (size_t)N);
+        std::vector<int32_t> h_d2((size_t)bs * (size_t)N);
+        CUDA_CHECK(cudaMemcpy(h_d1.data(), d_diff1, (size_t)bs * (size_t)N * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_d2.data(), d_diff2, (size_t)bs * (size_t)N * sizeof(int32_t), cudaMemcpyDeviceToHost));
+ 
+        for (int b = 0; b < bs; ++b) {
+            if (h_c1[b] != diff_count_target || h_c2[b] != diff_count_target) {
+                std::cerr << "Validation FAILED on bs=" << bs << ", batch=" << b
+                          << " count diff1=" << h_c1[b] << " diff2=" << h_c2[b] << std::endl;
+                exit(1);
+            }
+            auto ref = cpu_diff(
+                h_index1.data() + (size_t)b * (size_t)N,
+                h_index2.data() + (size_t)b * (size_t)N,
+                N);
+ 
+            std::vector<int32_t> gd1(h_d1.begin() + (size_t)b * (size_t)N,
+                                     h_d1.begin() + (size_t)b * (size_t)N + (size_t)h_c1[b]);
+            std::vector<int32_t> gd2(h_d2.begin() + (size_t)b * (size_t)N,
+                                     h_d2.begin() + (size_t)b * (size_t)N + (size_t)h_c2[b]);
+            std::sort(gd1.begin(), gd1.end());
+            std::sort(gd2.begin(), gd2.end());
+ 
+            if (ref.first != gd1 || ref.second != gd2) {
+                std::cerr << "Validation FAILED on bs=" << bs << ", batch=" << b << std::endl;
+                exit(1);
+            }
+        }
+    };
+ 
+    run_validate(1);
+ 
     const int WARMUP = 1000;
     const int ITERS = 100000;
-    
-    for(int i=0; i<WARMUP; i++) {
-        find_differences_kernel<<<1, 512>>>(d_index1, d_index2, d_diff1, d_diff1_count, d_diff2, d_diff2_count);
-    }
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    cudaEvent_t start, stop;
-    CUDA_CHECK(cudaEventCreate(&start));
-    CUDA_CHECK(cudaEventCreate(&stop));
-
-    CUDA_CHECK(cudaEventRecord(start));
-    for (int i = 0; i < ITERS; ++i) {
-        // 注: Kernel内部使用了 shared_memory 的 count，具有良好的幂等性，无需在 host 端每轮重置 count
-        find_differences_kernel<<<1, 512>>>(d_index1, d_index2, d_diff1, d_diff1_count, d_diff2, d_diff2_count);
-    }
-    CUDA_CHECK(cudaEventRecord(stop));
-    CUDA_CHECK(cudaEventSynchronize(stop));
-
-    float ms = 0.0f;
-    CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    
-    double avg_latency_us = (ms * 1000.0) / ITERS;
+ 
     std::cout << "========================================" << std::endl;
-    std::cout << "Benchmark iterations : " << ITERS << std::endl;
-    std::cout << "Total elapsed time   : " << ms << " ms" << std::endl;
-    std::cout << "Avg Kernel Latency   : " << avg_latency_us << " us (microseconds)" << std::endl;
+    std::cout << "Benchmark: avg launch latency (us)" << std::endl;
+    std::cout << "bs,avg_us" << std::endl;
+ 
+    for (int bs = 1; bs <= MAX_BS; bs <<= 1) {
+        for (int b = 0; b < bs; ++b) {
+            generate_pair(
+                h_index1.data() + (size_t)b * (size_t)N,
+                h_index2.data() + (size_t)b * (size_t)N,
+                N,
+                diff_count_target,
+                MAX_INDICES,
+                rng);
+        }
+        CUDA_CHECK(cudaMemcpy(
+            d_index1,
+            h_index1.data(),
+            (size_t)bs * (size_t)N * sizeof(int32_t),
+            cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(
+            d_index2,
+            h_index2.data(),
+            (size_t)bs * (size_t)N * sizeof(int32_t),
+            cudaMemcpyHostToDevice));
+ 
+        for (int i = 0; i < WARMUP; ++i) {
+            find_differences_kernel<<<bs, 512>>>(
+                d_index1,
+                d_index2,
+                d_diff1,
+                d_diff1_count,
+                d_diff2,
+                d_diff2_count,
+                N);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+ 
+        cudaEvent_t start, stop;
+        CUDA_CHECK(cudaEventCreate(&start));
+        CUDA_CHECK(cudaEventCreate(&stop));
+ 
+        CUDA_CHECK(cudaEventRecord(start));
+        for (int i = 0; i < ITERS; ++i) {
+            find_differences_kernel<<<bs, 512>>>(
+                d_index1,
+                d_index2,
+                d_diff1,
+                d_diff1_count,
+                d_diff2,
+                d_diff2_count,
+                N);
+        }
+        CUDA_CHECK(cudaEventRecord(stop));
+        CUDA_CHECK(cudaEventSynchronize(stop));
+ 
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+        CUDA_CHECK(cudaEventDestroy(start));
+        CUDA_CHECK(cudaEventDestroy(stop));
+ 
+        double avg_us = (ms * 1000.0) / ITERS;
+        std::cout << bs << "," << avg_us << std::endl;
+    }
+ 
     std::cout << "========================================" << std::endl;
-
-    // 清理
-    CUDA_CHECK(cudaEventDestroy(start));
-    CUDA_CHECK(cudaEventDestroy(stop));
+ 
     CUDA_CHECK(cudaFree(d_index1));
     CUDA_CHECK(cudaFree(d_index2));
     CUDA_CHECK(cudaFree(d_diff1));
     CUDA_CHECK(cudaFree(d_diff2));
     CUDA_CHECK(cudaFree(d_diff1_count));
     CUDA_CHECK(cudaFree(d_diff2_count));
-
+ 
     return 0;
 }
-
-// 
+ 
+// nvcc -O3 -std=c++17 -arch=native diff_indices.cu -o diff_indices
