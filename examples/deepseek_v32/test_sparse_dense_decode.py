@@ -18,6 +18,7 @@ def build_dense_inputs(
     seqlen_kv: int,
     heads: int,
     block_size: int,
+    num_split: int,
     device: str,
 ):
     dv = 512
@@ -26,7 +27,8 @@ def build_dense_inputs(
     h_kv = 1
     block_N = 64
     block_H = min(64, heads)
-    num_split = 1
+    total_blocks = ceildiv(seqlen_kv, block_N)
+    num_split = min(max(1, num_split), total_blocks)
     max_seqlen_pad = ceildiv(seqlen_kv, block_size) * block_size
     blocks_per_batch = max_seqlen_pad // block_size
 
@@ -35,8 +37,11 @@ def build_dense_inputs(
         (torch.randn((batch * blocks_per_batch, block_size, h_kv, d), dtype=torch.float16, device=device) / 10).clamp_(-10, 10).contiguous()
     )
 
-    block_table = torch.arange(batch * blocks_per_batch, dtype=torch.int32, device=device).view(batch, blocks_per_batch)
     cache_seqlens = torch.full((batch,), seqlen_kv, dtype=torch.int32, device=device)
+    block_table = torch.arange(
+        batch * max_seqlen_pad // block_size, dtype=torch.int32, device="cuda"
+    ).view(batch, max_seqlen_pad // block_size)
+    block_table = block_table.view(-1)[torch.randperm(block_table.numel())].view(batch, -1)
 
     q_nope = q[..., :dv].contiguous().view(batch, heads, dv)
     q_pe = q[..., dv:].contiguous().view(batch, heads, dpe)
@@ -72,7 +77,7 @@ def build_dense_inputs(
         return kernel(q_nope, q_pe, kv_nope, kv_pe, block_table, cache_seqlens, glse, out_partial)
 
     flops = batch * heads * seqlen_kv * (d + dv) * 2
-    return fn, flops
+    return fn, flops, num_split
 
 
 def build_sparse_inputs(
@@ -121,6 +126,7 @@ def main():
     parser.add_argument("--H", type=int, default=128)
     parser.add_argument("--topk", type=int, default=2048)
     parser.add_argument("--block_size", type=int, default=64)
+    parser.add_argument("--num_split", type=int, default=1)
     parser.add_argument("--warmup_ms", type=float, default=25)
     parser.add_argument("--rep_ms", type=float, default=100)
     parser.add_argument("--backend", type=str, default="event", choices=["event", "cupti", "cudagraph"])
@@ -134,7 +140,7 @@ def main():
 
     device = "cuda"
 
-    dense_fn, dense_flops = build_dense_inputs(args.B, args.SKV, args.H, args.block_size, device)
+    dense_fn, dense_flops, num_split = build_dense_inputs(args.B, args.SKV, args.H, args.block_size, args.num_split, device)
     sparse_fn, sparse_flops = build_sparse_inputs(args.B, args.SKV, args.H, args.topk, device)
 
     dense_fn()
@@ -149,7 +155,7 @@ def main():
     sparse_tflops = sparse_flops / (sparse_ms * 1e-3) / 1e12
 
     print(
-        f"dense mla_decode_tilelang: B={args.B}, S_q=1, SKV={args.SKV}, H={args.H}, dtype=float16, {dense_ms:.4f} ms, {dense_tflops:.2f} TFLOPs"
+        f"dense mla_decode_tilelang: B={args.B}, S_q=1, SKV={args.SKV}, H={args.H}, num_split={num_split}, dtype=float16, {dense_ms:.4f} ms, {dense_tflops:.2f} TFLOPs"
     )
     print(
         f"sparse sparse_mla_fwd:      B={args.B}, S_q=1, SKV={args.SKV}, H={args.H}, topk={args.topk}, dtype=bfloat16, {sparse_ms:.4f} ms, {sparse_tflops:.2f} TFLOPs"
