@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <utility>
 #include <cassert>
+#include <cmath>
+#include <cuda_bf16.h>
  
  #define CUDA_CHECK(call) \
 do { \
@@ -114,6 +116,32 @@ __global__ void find_differences_kernel(
         *b_diff2_count = s_diff2_count;
     }
 }
+
+__global__ void init_kv_kernel(__nv_bfloat16* __restrict__ kv, int max_indices, int D) {
+    size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    size_t total = (size_t)max_indices * (size_t)D;
+    if (i >= total) return;
+    int d = (int)(i % (size_t)D);
+    int idx = (int)(i / (size_t)D);
+    kv[i] = __float2bfloat16_rn((float)idx * 0.001f + (float)d * 0.01f);
+}
+
+__global__ void copy_diff_kernel(
+    const int32_t* __restrict__ src_idx,
+    const int32_t* __restrict__ dst_idx,
+    int pair_count,
+    __nv_bfloat16* __restrict__ kv,
+    int D)
+{
+    size_t i = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    size_t total = (size_t)pair_count * (size_t)D;
+    if (i >= total) return;
+    int d = (int)(i % (size_t)D);
+    int p = (int)(i / (size_t)D);
+    int32_t s = src_idx[p];
+    int32_t t = dst_idx[p];
+    kv[(size_t)t * (size_t)D + (size_t)d] = kv[(size_t)s * (size_t)D + (size_t)d];
+}
  
 static void generate_pair(
     int32_t* out1,
@@ -168,12 +196,41 @@ static std::pair<std::vector<int32_t>, std::vector<int32_t>> cpu_diff(
     std::sort(d2.begin(), d2.end());
     return {std::move(d1), std::move(d2)};
 }
+
+static void generate_pairs(
+    int32_t* out_src,
+    int32_t* out_dst,
+    int pair_count,
+    int32_t max_indices,
+    std::mt19937& rng)
+{
+    std::uniform_int_distribution<int32_t> dist(0, max_indices - 1);
+    std::unordered_set<int32_t> used_src;
+    std::unordered_set<int32_t> used_dst;
+    used_src.reserve((size_t)pair_count * 2);
+    used_dst.reserve((size_t)pair_count * 2);
+    for (int i = 0; i < pair_count; ++i) {
+        int32_t s = 0;
+        while (true) {
+            s = dist(rng);
+            if (used_src.insert(s).second) break;
+        }
+        int32_t t = 0;
+        while (true) {
+            t = dist(rng);
+            if (t != s && used_dst.insert(t).second) break;
+        }
+        out_src[i] = s;
+        out_dst[i] = t;
+    }
+}
  
 int main() {
     const int MAX_BS = 128;
     const int N = 2048;
     const int diff_count_target = 48;
     constexpr int32_t MAX_INDICES = 1 << 20;
+    const int KV_D = 128;
  
     assert((MAX_BS & (MAX_BS - 1)) == 0);
     assert(diff_count_target >= 0 && diff_count_target <= N);
@@ -182,6 +239,7 @@ int main() {
     std::cout << "Config: MAX_BS=" << MAX_BS
               << ", N=" << N
               << ", differences=" << diff_count_target
+              << ", KV_D=" << KV_D
               << std::endl;
  
     std::vector<int32_t> h_index1((size_t)MAX_BS * (size_t)N);
@@ -190,6 +248,8 @@ int main() {
  
     int32_t *d_index1 = nullptr, *d_index2 = nullptr, *d_diff1 = nullptr, *d_diff2 = nullptr;
     int *d_diff1_count = nullptr, *d_diff2_count = nullptr;
+    __nv_bfloat16 *d_kv = nullptr;
+    int32_t *d_pair_src = nullptr, *d_pair_dst = nullptr;
  
     CUDA_CHECK(cudaMalloc(&d_index1, (size_t)MAX_BS * (size_t)N * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_index2, (size_t)MAX_BS * (size_t)N * sizeof(int32_t)));
@@ -197,6 +257,9 @@ int main() {
     CUDA_CHECK(cudaMalloc(&d_diff2, (size_t)MAX_BS * (size_t)N * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_diff1_count, (size_t)MAX_BS * sizeof(int)));
     CUDA_CHECK(cudaMalloc(&d_diff2_count, (size_t)MAX_BS * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d_kv, (size_t)MAX_INDICES * (size_t)KV_D * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_pair_src, (size_t)MAX_BS * (size_t)diff_count_target * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_pair_dst, (size_t)MAX_BS * (size_t)diff_count_target * sizeof(int32_t)));
  
     auto run_validate = [&](int bs) {
         for (int b = 0; b < bs; ++b) {
@@ -335,12 +398,122 @@ int main() {
  
     std::cout << "========================================" << std::endl;
  
+    std::vector<int32_t> h_pair_src((size_t)MAX_BS * (size_t)diff_count_target);
+    std::vector<int32_t> h_pair_dst((size_t)MAX_BS * (size_t)diff_count_target);
+ 
+    {
+        const int bs = 1;
+        const int pair_count = bs * diff_count_target;
+        for (int b = 0; b < bs; ++b) {
+            generate_pairs(
+                h_pair_src.data() + (size_t)b * (size_t)diff_count_target,
+                h_pair_dst.data() + (size_t)b * (size_t)diff_count_target,
+                diff_count_target,
+                MAX_INDICES,
+                rng);
+        }
+        CUDA_CHECK(cudaMemcpy(d_pair_src, h_pair_src.data(), (size_t)pair_count * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pair_dst, h_pair_dst.data(), (size_t)pair_count * sizeof(int32_t), cudaMemcpyHostToDevice));
+ 
+        {
+            size_t total = (size_t)MAX_INDICES * (size_t)KV_D;
+            int threads = 256;
+            int blocks = (int)((total + (size_t)threads - 1) / (size_t)threads);
+            init_kv_kernel<<<blocks, threads>>>(d_kv, MAX_INDICES, KV_D);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+ 
+        {
+            size_t total = (size_t)pair_count * (size_t)KV_D;
+            int threads = 256;
+            int blocks = (int)((total + (size_t)threads - 1) / (size_t)threads);
+            copy_diff_kernel<<<blocks, threads>>>(d_pair_src, d_pair_dst, pair_count, d_kv, KV_D);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+ 
+        int check_pairs = std::min(4, pair_count);
+        std::vector<__nv_bfloat16> row((size_t)KV_D);
+        for (int i = 0; i < check_pairs; ++i) {
+            int32_t s = h_pair_src[i];
+            int32_t t = h_pair_dst[i];
+            CUDA_CHECK(cudaMemcpy(row.data(), d_kv + (size_t)t * (size_t)KV_D, (size_t)KV_D * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            for (int d = 0; d < KV_D; ++d) {
+                float val = (float)s * 0.001f + (float)d * 0.01f;
+                float expected = __bfloat162float(__float2bfloat16_rn(val));
+                float got = __bfloat162float(row[(size_t)d]);
+                if (std::fabs(got - expected) > 1e-6f) {
+                    std::cerr << "copy_diff validation failed at pair " << i << " d=" << d
+                              << " src=" << s << " dst=" << t
+                              << " got=" << got << " expected=" << expected << std::endl;
+                    return 1;
+                }
+            }
+        }
+    }
+ 
+    std::cout << "Benchmark: copy_diff avg latency (us)" << std::endl;
+    std::cout << "bs,avg_us" << std::endl;
+    for (int bs = 1; bs <= MAX_BS; bs <<= 1) {
+        const int pair_count = bs * diff_count_target;
+        for (int b = 0; b < bs; ++b) {
+            generate_pairs(
+                h_pair_src.data() + (size_t)b * (size_t)diff_count_target,
+                h_pair_dst.data() + (size_t)b * (size_t)diff_count_target,
+                diff_count_target,
+                MAX_INDICES,
+                rng);
+        }
+        CUDA_CHECK(cudaMemcpy(d_pair_src, h_pair_src.data(), (size_t)pair_count * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pair_dst, h_pair_dst.data(), (size_t)pair_count * sizeof(int32_t), cudaMemcpyHostToDevice));
+ 
+        {
+            size_t total = (size_t)MAX_INDICES * (size_t)KV_D;
+            int threads = 256;
+            int blocks = (int)((total + (size_t)threads - 1) / (size_t)threads);
+            init_kv_kernel<<<blocks, threads>>>(d_kv, MAX_INDICES, KV_D);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+ 
+        for (int i = 0; i < WARMUP; ++i) {
+            size_t total = (size_t)pair_count * (size_t)KV_D;
+            int threads = 256;
+            int blocks = (int)((total + (size_t)threads - 1) / (size_t)threads);
+            copy_diff_kernel<<<blocks, threads>>>(d_pair_src, d_pair_dst, pair_count, d_kv, KV_D);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+ 
+        cudaEvent_t start, stop;
+        CUDA_CHECK(cudaEventCreate(&start));
+        CUDA_CHECK(cudaEventCreate(&stop));
+ 
+        CUDA_CHECK(cudaEventRecord(start));
+        for (int i = 0; i < ITERS; ++i) {
+            size_t total = (size_t)pair_count * (size_t)KV_D;
+            int threads = 256;
+            int blocks = (int)((total + (size_t)threads - 1) / (size_t)threads);
+            copy_diff_kernel<<<blocks, threads>>>(d_pair_src, d_pair_dst, pair_count, d_kv, KV_D);
+        }
+        CUDA_CHECK(cudaEventRecord(stop));
+        CUDA_CHECK(cudaEventSynchronize(stop));
+ 
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+        CUDA_CHECK(cudaEventDestroy(start));
+        CUDA_CHECK(cudaEventDestroy(stop));
+ 
+        double avg_us = (ms * 1000.0) / ITERS;
+        std::cout << bs << "," << avg_us << std::endl;
+    }
+ 
     CUDA_CHECK(cudaFree(d_index1));
     CUDA_CHECK(cudaFree(d_index2));
     CUDA_CHECK(cudaFree(d_diff1));
     CUDA_CHECK(cudaFree(d_diff2));
     CUDA_CHECK(cudaFree(d_diff1_count));
     CUDA_CHECK(cudaFree(d_diff2_count));
+    CUDA_CHECK(cudaFree(d_kv));
+    CUDA_CHECK(cudaFree(d_pair_src));
+    CUDA_CHECK(cudaFree(d_pair_dst));
  
     return 0;
 }
