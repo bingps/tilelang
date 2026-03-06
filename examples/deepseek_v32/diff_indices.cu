@@ -11,6 +11,7 @@
 #include <cassert>
 #include <cmath>
 #include <cuda_bf16.h>
+#include <cstdlib>
  
  #define CUDA_CHECK(call) \
 do { \
@@ -225,15 +226,20 @@ static void generate_pairs(
     }
 }
  
-int main() {
-    const int MAX_BS = 128;
+int main(int argc, char** argv) {
+    const int MAX_BS = 64;
     const int N = 2048;
-    const int diff_count_target = 48;
+    int diff_count_target = 48;
     constexpr int32_t MAX_INDICES = 1 << 20;
-    const int KV_D = 128;
+    const int KV_D = 576;
  
     assert((MAX_BS & (MAX_BS - 1)) == 0);
-    assert(diff_count_target >= 0 && diff_count_target <= N);
+    if (argc >= 2) diff_count_target = std::atoi(argv[1]);
+    if (diff_count_target <= 0 || diff_count_target > N) {
+        std::cerr << "Usage: " << argv[0] << " [diff_count_target]\n"
+                  << "  diff_count_target must be in [1, " << N << "]" << std::endl;
+        return 1;
+    }
     assert(MAX_INDICES >= (N + diff_count_target));
  
     std::cout << "Config: MAX_BS=" << MAX_BS
@@ -330,7 +336,7 @@ int main() {
     run_validate(1);
  
     const int WARMUP = 1000;
-    const int ITERS = 100000;
+    const int ITERS = 10000;
  
     std::cout << "========================================" << std::endl;
     std::cout << "Benchmark: avg launch latency (us)" << std::endl;
