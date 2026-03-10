@@ -18,10 +18,19 @@
 #define DIFF_HASH_TABLE_SIZE 8192
 #endif
 
+#ifndef FIND_DIFFERENCES_THREADS
+#define FIND_DIFFERENCES_THREADS 1024
+#endif
+
 static_assert((DIFF_HASH_TABLE_SIZE & (DIFF_HASH_TABLE_SIZE - 1)) == 0,
               "DIFF_HASH_TABLE_SIZE must be a power of two");
+static_assert(FIND_DIFFERENCES_THREADS > 0,
+              "FIND_DIFFERENCES_THREADS must be positive");
 
 #define DIFF_HASH_TABLE_MASK (DIFF_HASH_TABLE_SIZE - 1)
+
+constexpr size_t DIFF_HASH_TABLE_BYTES =
+    (size_t)DIFF_HASH_TABLE_SIZE * sizeof(unsigned long long);
 
  #define CUDA_CHECK(call) \
 do { \
@@ -60,7 +69,7 @@ __global__ void find_differences_kernel(
     int* __restrict__ b_diff1_count = diff1_count + b;
     int* __restrict__ b_diff2_count = diff2_count + b;
  
-    __shared__ unsigned long long ht[DIFF_HASH_TABLE_SIZE];
+    extern __shared__ unsigned long long ht[];
     __shared__ int s_diff1_count;
     __shared__ int s_diff2_count;
  
@@ -70,6 +79,7 @@ __global__ void find_differences_kernel(
         s_diff1_count = 0;
         s_diff2_count = 0;
     }
+
     for (int i = tid; i < DIFF_HASH_TABLE_SIZE; i += blockDim.x) {
         ht[i] = 0ULL;
     }
@@ -80,10 +90,13 @@ __global__ void find_differences_kernel(
         unsigned long long entry = (1ULL << 32) | key;
         uint32_t pos = hash_func(key) & DIFF_HASH_TABLE_MASK;
  
+        uint32_t step = 1;
         while (true) {
             unsigned long long old = atomicCAS(&ht[pos], 0ULL, entry);
             if (old == 0ULL) break;
-            pos = (pos + 1) & DIFF_HASH_TABLE_MASK;
+            // pos = (pos + 1) & DIFF_HASH_TABLE_MASK;
+            pos = (pos + step) & DIFF_HASH_TABLE_MASK;
+            step++;
         }
     }
     __syncthreads();
@@ -93,6 +106,7 @@ __global__ void find_differences_kernel(
         uint32_t pos = hash_func(key) & DIFF_HASH_TABLE_MASK;
         bool found = false;
  
+        uint32_t step = 1;
         while (true) {
             unsigned long long old = ht[pos];
             if (old == 0ULL) break;
@@ -103,7 +117,9 @@ __global__ void find_differences_kernel(
                 found = true;
                 break;
             }
-            pos = (pos + 1) & DIFF_HASH_TABLE_MASK;
+            // pos = (pos + 1) & DIFF_HASH_TABLE_MASK;
+            pos = (pos + step) & DIFF_HASH_TABLE_MASK;
+            step++;
         }
  
         if (!found) {
@@ -120,8 +136,9 @@ __global__ void find_differences_kernel(
             b_diff1[out_idx] = (int32_t)(val & 0xFFFFFFFF);
         }
     }
+
     __syncthreads();
- 
+
     if (tid == 0) {
         *b_diff1_count = s_diff1_count;
         *b_diff2_count = s_diff2_count;
@@ -300,6 +317,38 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMalloc(&d_pair_src, (size_t)MAX_BS * (size_t)diff_count_target * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_pair_dst, (size_t)MAX_BS * (size_t)diff_count_target * sizeof(int32_t)));
     }
+
+    {
+        int device = 0;
+        cudaDeviceProp prop;
+        CUDA_CHECK(cudaGetDevice(&device));
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+        if (DIFF_HASH_TABLE_BYTES > (size_t)prop.sharedMemPerBlockOptin) {
+            std::cerr << "DIFF_HASH_TABLE_SIZE=" << DIFF_HASH_TABLE_SIZE
+                      << " requires " << DIFF_HASH_TABLE_BYTES
+                      << " bytes of shared memory, but device supports at most "
+                      << prop.sharedMemPerBlockOptin << " opt-in bytes per block"
+                      << std::endl;
+            return 1;
+        }
+        if (DIFF_HASH_TABLE_BYTES > (size_t)prop.sharedMemPerBlock) {
+            CUDA_CHECK(cudaFuncSetAttribute(
+                find_differences_kernel,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,
+                (int)DIFF_HASH_TABLE_BYTES));
+        }
+    }
+
+    auto launch_find_differences = [&](int bs) {
+        find_differences_kernel<<<bs, FIND_DIFFERENCES_THREADS, DIFF_HASH_TABLE_BYTES>>>(
+            d_index1,
+            d_index2,
+            d_diff1,
+            d_diff1_count,
+            d_diff2,
+            d_diff2_count,
+            N);
+    };
  
     auto run_validate = [&](int bs) {
         for (int b = 0; b < bs; ++b) {
@@ -323,14 +372,7 @@ int main(int argc, char** argv) {
             (size_t)bs * (size_t)N * sizeof(int32_t),
             cudaMemcpyHostToDevice));
  
-        find_differences_kernel<<<bs, 256>>>(
-            d_index1,
-            d_index2,
-            d_diff1,
-            d_diff1_count,
-            d_diff2,
-            d_diff2_count,
-            N);
+        launch_find_differences(bs);
         CUDA_CHECK(cudaDeviceSynchronize());
  
         std::vector<int> h_c1(bs, 0), h_c2(bs, 0);
@@ -369,8 +411,8 @@ int main(int argc, char** argv) {
  
     run_validate(1);
  
-    const int WARMUP = 0;
-    const int ITERS = 10;
+    const int WARMUP = 100;
+    const int ITERS = 10000;
  
     std::cout << "========================================" << std::endl;
     std::cout << "Benchmark: avg launch latency (us)" << std::endl;
@@ -398,14 +440,7 @@ int main(int argc, char** argv) {
             cudaMemcpyHostToDevice));
  
         for (int i = 0; i < WARMUP; ++i) {
-            find_differences_kernel<<<bs, 512>>>(
-                d_index1,
-                d_index2,
-                d_diff1,
-                d_diff1_count,
-                d_diff2,
-                d_diff2_count,
-                N);
+            launch_find_differences(bs);
         }
         CUDA_CHECK(cudaDeviceSynchronize());
  
@@ -415,14 +450,7 @@ int main(int argc, char** argv) {
  
         CUDA_CHECK(cudaEventRecord(start));
         for (int i = 0; i < ITERS; ++i) {
-            find_differences_kernel<<<bs, 512>>>(
-                d_index1,
-                d_index2,
-                d_diff1,
-                d_diff1_count,
-                d_diff2,
-                d_diff2_count,
-                N);
+            launch_find_differences(bs);
         }
         CUDA_CHECK(cudaEventRecord(stop));
         CUDA_CHECK(cudaEventSynchronize(stop));
